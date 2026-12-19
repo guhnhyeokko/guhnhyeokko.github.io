@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 import yaml
 from datetime import datetime
 from scholarly import scholarly
@@ -43,87 +44,84 @@ def get_scholar_citations() -> None:
     print(f"Fetching citations for Google Scholar ID: {SCHOLAR_USER_ID}")
     today = datetime.now().strftime("%Y-%m-%d")
 
-    # Check if the output file was already updated today
+    # Read and validate existing data before fetching. Never overwrite an unreadable file.
+    existing_data = {}
     if os.path.exists(OUTPUT_FILE):
-        try:
-            with open(OUTPUT_FILE, "r") as f:
-                existing_data = yaml.safe_load(f)
-            if (
-                existing_data
-                and "metadata" in existing_data
-                and "last_updated" in existing_data["metadata"]
-            ):
-                print(f"Last updated on: {existing_data['metadata']['last_updated']}")
-                if existing_data["metadata"]["last_updated"] == today:
-                    print("Citations data is already up-to-date. Skipping fetch.")
-                    return
-        except Exception as e:
-            print(
-                f"Warning: Could not read existing citation data from {OUTPUT_FILE}: {e}. The file may be missing or corrupted."
-            )
+        with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
+            existing_data = yaml.safe_load(f)
+        if (
+            not isinstance(existing_data, dict)
+            or not isinstance(existing_data.get("metadata"), dict)
+            or not isinstance(existing_data.get("papers"), dict)
+        ):
+            raise ValueError(f"Invalid existing citation data in {OUTPUT_FILE}")
+        if existing_data["metadata"].get("last_updated") == today:
+            print("Citations data is already up-to-date. Skipping fetch.")
+            return
 
-    citation_data = {"metadata": {"last_updated": today}, "papers": {}}
+    existing_papers = existing_data.get("papers", {})
+    citation_data = {
+        "metadata": {**existing_data.get("metadata", {}), "last_updated": today},
+        "papers": {},
+    }
 
     scholarly.set_timeout(15)
     scholarly.set_retries(3)
-    try:
-        author = scholarly.search_author_id(SCHOLAR_USER_ID)
-        author_data = scholarly.fill(author)
-    except Exception as e:
-        print(
-            f"Error fetching author data from Google Scholar for user ID '{SCHOLAR_USER_ID}': {e}. Please check your internet connection and Scholar user ID."
-        )
-        sys.exit(1)
-
-    if not author_data:
-        print(
-            f"Could not fetch author data for user ID '{SCHOLAR_USER_ID}'. Please verify the Scholar user ID and try again."
-        )
-        sys.exit(1)
-
-    if "publications" not in author_data:
-        print(f"No publications found in author data for user ID '{SCHOLAR_USER_ID}'.")
-        sys.exit(1)
+    author = scholarly.search_author_id(SCHOLAR_USER_ID)
+    author_data = scholarly.fill(author)
+    if not author_data or not author_data.get("publications"):
+        raise ValueError("Google Scholar returned no publications; keeping existing data.")
 
     for pub in author_data["publications"]:
-        try:
-            pub_id = pub.get("pub_id") or pub.get("author_pub_id")
-            if not pub_id:
-                print(
-                    f"Warning: No ID found for publication: {pub.get('bib', {}).get('title', 'Unknown')}. This publication will be skipped."
-                )
-                continue
+        pub_id = pub.get("pub_id") or pub.get("author_pub_id")
+        title = pub.get("bib", {}).get("title")
+        citations = pub.get("num_citations")
+        if (
+            not isinstance(pub_id, str)
+            or not pub_id.strip()
+            or pub_id in citation_data["papers"]
+            or not isinstance(title, str)
+            or not title.strip()
+            or type(citations) is not int
+            or citations < 0
+        ):
+            raise ValueError(f"Malformed or duplicate publication: {pub_id!r}; keeping existing data.")
 
-            title = pub.get("bib", {}).get("title", "Unknown Title")
-            year = pub.get("bib", {}).get("pub_year", "Unknown Year")
-            citations = pub.get("num_citations", 0)
+        old_paper = existing_papers.get(pub_id, {})
+        year = pub.get("bib", {}).get("pub_year") or old_paper.get("year", "Unknown Year")
+        citation_data["papers"][pub_id] = {
+            **old_paper,
+            "title": title,
+            "year": year,
+            "citations": citations,
+        }
 
-            print(f"Found: {title} ({year}) - Citations: {citations}")
+    # A partial response (or changed IDs) must not silently delete tracked publications.
+    missing_ids = existing_papers.keys() - citation_data["papers"].keys()
+    if missing_ids:
+        raise ValueError(
+            f"Google Scholar response is missing {len(missing_ids)} tracked publication(s); "
+            "review the profile before removing any existing records."
+        )
 
-            citation_data["papers"][pub_id] = {
-                "title": title,
-                "year": year,
-                "citations": citations,
-            }
-        except Exception as e:
-            print(
-                f"Error processing publication '{pub.get('bib', {}).get('title', 'Unknown')}': {e}. This publication will be skipped."
-            )
-
-    # Compare new data with existing data
-    if existing_data and existing_data.get("papers") == citation_data["papers"]:
+    if existing_papers == citation_data["papers"]:
         print("No changes in citation data. Skipping file update.")
         return
 
+    # Write atomically in the same directory so interruptions cannot truncate the old file.
+    temp_name = None
     try:
-        with open(OUTPUT_FILE, "w") as f:
-            yaml.dump(citation_data, f, width=1000, sort_keys=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(OUTPUT_FILE),
+            prefix=".citations-", suffix=".tmp", delete=False
+        ) as f:
+            temp_name = f.name
+            yaml.safe_dump(citation_data, f, width=1000, sort_keys=True)
+        os.replace(temp_name, OUTPUT_FILE)
         print(f"Citation data saved to {OUTPUT_FILE}")
-    except Exception as e:
-        print(
-            f"Error writing citation data to {OUTPUT_FILE}: {e}. Please check file permissions and disk space."
-        )
-        sys.exit(1)
+    finally:
+        if temp_name is not None and os.path.exists(temp_name):
+            os.unlink(temp_name)
 
 
 if __name__ == "__main__":

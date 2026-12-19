@@ -1,3 +1,5 @@
 nbconvert
 pyyaml
-scholarly
+scholarly==1.7.11
+# scholarly 1.7.11 imports the v1-only bibtexparser.bibdatabase module.
+bibtexparser==1.4.3
