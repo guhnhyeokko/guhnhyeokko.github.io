@@ -2,10 +2,22 @@ name: Update Google Scholar Citations
 
 on:
   schedule:
-    - cron: "0 0 * * 1" # Monday
-    - cron: "0 0 * * 3" # Wednesday
-    - cron: "0 0 * * 5" # Friday
+    # Avoid the top-of-hour load spike (09:17 KST on Mon/Wed/Fri).
+    - cron: "17 0 * * 1,3,5"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish changes to the default branch (unchecked = dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write # Explicitly dispatch the existing site deployment after a successful push.
+
+concurrency:
+  group: update-citations-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   update-citations:
@@ -23,79 +35,69 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
+      - name: Install and check dependencies
         run: |
-          echo "🔧 Installing dependencies..."
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -c "from bibtexparser.bibdatabase import BibDatabase; from scholarly import scholarly"
+
+      - name: Test citation updater
+        run: python -m unittest discover -s tests -p test_update_scholar_citations.py -v
 
       - name: Save current citations.yml hash
         id: before
         run: |
-          echo "📦 Checking existing citations.yml hash..."
           if [ -f _data/citations.yml ]; then
             sha_before=$(sha256sum _data/citations.yml | awk '{print $1}')
-            echo "sha_before=$sha_before" >> $GITHUB_OUTPUT
-            echo "📝 SHA before: $sha_before"
           else
-            echo "sha_before=none" >> $GITHUB_OUTPUT
-            echo "📝 No existing citations.yml file found."
+            sha_before=none
           fi
+          echo "sha_before=$sha_before" >> "$GITHUB_OUTPUT"
+          echo "SHA before: $sha_before"
 
       - name: Run citation update script
         id: run_citation_update
         shell: bash
         run: |
-          set +e
-          echo "🚀 Running citation update script (single attempt)..."
-          start_time=$(date)
-          timeout 90 python bin/update_scholar_citations.py
-          status=$?
-          end_time=$(date)
-          if [ $status -eq 0 ]; then
-            echo "✅ Citation update succeeded (started at $start_time, ended at $end_time)."
-            echo "✅ Citation update succeeded." >> $GITHUB_STEP_SUMMARY
+          if timeout --kill-after=5s 90s python bin/update_scholar_citations.py; then
+            echo "Citation update script completed successfully." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "❌ Citation update script failed with exit code $status (started at $start_time, ended at $end_time)."
-            echo "❌ Citation update script failed with exit code $status." >> $GITHUB_STEP_SUMMARY
-          fi
-          set -e
-
-      - name: Save new citations.yml hash
-        id: after
-        run: |
-          echo "🔍 Checking updated citations.yml hash..."
-          if [ -f _data/citations.yml ]; then
-            sha_after=$(sha256sum _data/citations.yml | awk '{print $1}')
-            echo "sha_after=$sha_after" >> $GITHUB_OUTPUT
-            echo "📝 SHA after: $sha_after"
-          else
-            echo "sha_after=none" >> $GITHUB_OUTPUT
-            echo "📝 citations.yml was not created or is missing."
+            status=$?
+            echo "::error::Citation update script failed (exit code $status); nothing will be published."
+            echo "Citation update failed (exit code $status); nothing will be published." >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
           fi
 
       - name: Report citations.yml change in summary
+        env:
+          SHA_BEFORE: ${{ steps.before.outputs.sha_before }}
         run: |
-          echo "📋 Comparing citation file hashes..."
-          if [ "${{ steps.before.outputs.sha_before }}" != "${{ steps.after.outputs.sha_after }}" ]; then
-            echo "✅ _data/citations.yml was updated."
-            echo "✅ _data/citations.yml was updated." >> $GITHUB_STEP_SUMMARY
+          sha_after=$(sha256sum _data/citations.yml | awk '{print $1}')
+          echo "SHA after: $sha_after"
+          if [ "$SHA_BEFORE" != "$sha_after" ]; then
+            echo "Citation data changed in the runner." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "ℹ️ _data/citations.yml was not changed."
-            echo "ℹ️ _data/citations.yml was not changed." >> $GITHUB_STEP_SUMMARY
+            echo "Citation data unchanged; no commit needed." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Configure Git
+      - name: Commit, push, and request site deployment if changed
+        if: ${{ success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'schedule' || inputs.publish) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config --local user.email "actions@github.com"
           git config --local user.name "GitHub Actions"
-          echo "🔧 Git configured."
-
-      - name: Commit and push if changed
-        run: |
-          git add _data/citations.yml
-          git diff --staged --quiet || (
-            echo "📤 Committing and pushing changes..."
+          git add -- _data/citations.yml
+          if ! git diff --staged --quiet; then
             git commit -m "Update Google Scholar citations"
             git push
-          )
+            echo "Updated citation data pushed to the repository." >> "$GITHUB_STEP_SUMMARY"
+            # GITHUB_TOKEN pushes do not trigger the push-based deployment workflow.
+            if gh workflow run deploy.yml --ref "$GITHUB_REF_NAME"; then
+              echo "Site deployment requested (check Deploy site for completion)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Citation data was pushed, but site deployment could not be requested. Run Deploy site manually."
+              exit 1
+            fi
+          fi
